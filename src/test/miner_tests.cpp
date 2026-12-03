@@ -743,6 +743,25 @@ void MinerTestingSetup::TestPrioritisedMining(const CScript& scriptPubKey, const
     }
 }
 
+BOOST_AUTO_TEST_CASE(RegenerateCommitments_without_existing_commitment)
+{
+    CBlock block;
+    block.hashPrevBlock = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip()->GetBlockHash());
+    CMutableTransaction coinbase;
+    coinbase.vin.resize(1);
+    coinbase.vin[0].prevout.SetNull();
+    coinbase.vin[0].scriptSig = CScript{} << 1;
+    coinbase.vout.assign(1, CTxOut{});
+    coinbase.vout[0].SetEmpty();
+    block.vtx.push_back(MakeTransactionRef(std::move(coinbase)));
+    block.hashMerkleRoot = BlockMerkleRoot(block);
+
+    BOOST_CHECK_EQUAL(GetWitnessCommitmentIndex(block), NO_WITNESS_COMMITMENT);
+    BOOST_CHECK_NO_THROW(node::RegenerateCommitments(block, *m_node.chainman));
+    BOOST_CHECK_NE(GetWitnessCommitmentIndex(block), NO_WITNESS_COMMITMENT);
+    BOOST_CHECK(block.hashMerkleRoot == BlockMerkleRoot(block));
+}
+
 // NOTE: These tests rely on CreateNewBlock doing its own self-validation!
 BOOST_AUTO_TEST_CASE(CreateNewBlock_validity)
 {

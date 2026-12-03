@@ -12,6 +12,7 @@
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
+#include <consensus/recovery.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <deploymentstatus.h>
@@ -67,7 +68,10 @@ int64_t UpdateTime(CBlockHeader* pblock, const Consensus::Params& consensusParam
 void RegenerateCommitments(CBlock& block, ChainstateManager& chainman)
 {
     CMutableTransaction tx{*block.vtx.at(0)};
-    tx.vout.erase(tx.vout.begin() + GetWitnessCommitmentIndex(block));
+    const int commitment_index{GetWitnessCommitmentIndex(block)};
+    if (commitment_index != NO_WITNESS_COMMITMENT) {
+        tx.vout.erase(tx.vout.begin() + commitment_index);
+    }
     block.vtx.at(0) = MakeTransactionRef(tx);
 
     const CBlockIndex* prev_block = WITH_LOCK(::cs_main, return chainman.m_blockman.LookupBlockIndex(block.hashPrevBlock));
@@ -136,6 +140,43 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock()
     CBlockIndex* pindexPrev = m_chainstate.m_chain.Tip();
     assert(pindexPrev != nullptr);
     nHeight = pindexPrev->nHeight + 1;
+    int64_t recovery_sigops_cost{0};
+    if (Consensus::IsBtcwSpaceUpdateHeight(chainparams.GetConsensus(), nHeight)) {
+        if (!m_options.btcw_space_update_stake_template) {
+            throw std::runtime_error("BTCW-SPACE Update height requires the staking wallet block path");
+        }
+        const CTransactionRef& recovery{
+            Consensus::GetBtcwSpaceUpdateTransaction(chainparams.GetConsensus())};
+        if (!recovery) throw std::runtime_error("Recovery transaction is not configured");
+        CAmount recovery_input_value{0};
+        for (const CTxIn& input : recovery->vin) {
+            const Coin& coin{m_chainstate.CoinsTip().AccessCoin(input.prevout)};
+            if (coin.IsSpent() || !MoneyRange(coin.out.nValue) ||
+                coin.out.nValue > MAX_MONEY - recovery_input_value) {
+                throw std::runtime_error("Recovery transaction input is unavailable");
+            }
+            recovery_input_value += coin.out.nValue;
+        }
+        if (recovery_input_value != recovery->GetValueOut()) {
+            throw std::runtime_error("Recovery transaction value mismatch");
+        }
+        recovery_sigops_cost = GetTransactionSigOpCost(
+            *recovery, m_chainstate.CoinsTip(), STANDARD_SCRIPT_VERIFY_FLAGS);
+        const uint64_t recovery_weight{
+            Consensus::BtcwSpaceUpdateTransactionWeight(chainparams.GetConsensus())};
+        if (recovery_weight > m_options.nBlockMaxWeight ||
+            nBlockWeight > m_options.nBlockMaxWeight - recovery_weight) {
+            throw std::runtime_error("Recovery transaction exceeds the block-template weight budget");
+        }
+        if (recovery_sigops_cost < 0 ||
+            static_cast<uint64_t>(recovery_sigops_cost) >
+                MAX_BLOCK_SIGOPS_COST - nBlockSigOpsCost) {
+            throw std::runtime_error("Recovery transaction exceeds the block-template sigop budget");
+        }
+        nBlockWeight += recovery_weight;
+        nBlockSigOpsCost += recovery_sigops_cost;
+        ++nBlockTx;
+    }
 
     pblock->nVersion = m_chainstate.m_chainman.m_versionbitscache.ComputeBlockVersion(pindexPrev, chainparams.GetConsensus());
     // -regtest only: allow overriding block.nVersion with
@@ -197,6 +238,14 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock()
     coinbase_tx.lock_time = coinbaseTx.nLockTime;
 
     pblock->vtx[0] = MakeTransactionRef(std::move(coinbaseTx));
+    if (Consensus::IsBtcwSpaceUpdateHeight(chainparams.GetConsensus(), nHeight)) {
+        const CTransactionRef& recovery{
+            Consensus::GetBtcwSpaceUpdateTransaction(chainparams.GetConsensus())};
+        if (!recovery) throw std::runtime_error("Recovery transaction is not configured");
+        pblock->vtx.insert(pblock->vtx.begin() + 1, recovery);
+        pblocktemplate->vTxFees.insert(pblocktemplate->vTxFees.begin(), 0);
+        pblocktemplate->vTxSigOpsCost.insert(pblocktemplate->vTxSigOpsCost.begin(), recovery_sigops_cost);
+    }
     m_chainstate.m_chainman.GenerateCoinbaseCommitment(*pblock, pindexPrev);
 
     const CTransactionRef& final_coinbase{pblock->vtx[0]};
@@ -220,7 +269,8 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock()
     pblock->nBits          = GetNextWorkRequired(pindexPrev, pblock, chainparams.GetConsensus());
     pblock->nNonce         = 0;
 
-    if (m_options.test_block_validity) {
+    if (m_options.test_block_validity &&
+        !Consensus::IsBtcwSpaceUpdateHeight(chainparams.GetConsensus(), nHeight)) {
         // if nHeight <= 16, and include_dummy_extranonce=false this will fail due to bad-cb-length.
         if (BlockValidationState state{TestBlockValidity(m_chainstate, *pblock, /*check_pow=*/false, /*check_merkle_root=*/false)}; !state.IsValid()) {
             throw std::runtime_error(strprintf("TestBlockValidity failed: %s", state.ToString()));
@@ -252,6 +302,10 @@ bool BlockAssembler::TestChunkBlockLimits(FeePerWeight chunk_feerate, int64_t ch
 bool BlockAssembler::TestChunkTransactions(const std::vector<CTxMemPoolEntryRef>& txs) const
 {
     for (const auto tx : txs) {
+        if (Consensus::BtcwSpaceUpdateInputsLocked(chainparams.GetConsensus(), nHeight) &&
+            Consensus::SpendsBtcwSpaceUpdateInput(chainparams.GetConsensus(), tx.get().GetTx())) {
+            return false;
+        }
         if (!IsFinalTx(tx.get().GetTx(), nHeight, m_lock_time_cutoff)) {
             return false;
         }

@@ -8,6 +8,7 @@
 #include <arith_uint256.h>
 #include <chain.h>
 #include <consensus/consensus.h>
+#include <consensus/recovery.h>
 #include <primitives/block.h>
 #include <uint256.h>
 #include <util/check.h>
@@ -299,6 +300,34 @@ unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHead
 {
     assert(pindexLast != nullptr);
     if (params.fPowNoRetargeting) return pindexLast->nBits;
+
+    const auto& update{params.btcw_space_update};
+    if (Consensus::BtcwSpaceUpdateEnabled(params) &&
+        pindexLast->nHeight >= update->height - 1) {
+        const int settled_anchor_height{update->height + update->transition_blocks - 1};
+        const bool transition{pindexLast->nHeight < settled_anchor_height};
+        const CBlockIndex* anchor{pindexLast->GetAncestor(
+            transition ? update->height - 1 : settled_anchor_height)};
+        assert(anchor);
+        arith_uint256 reference_target;
+        reference_target.SetCompact(anchor->nBits);
+        const arith_uint256 pow_limit{UintToArith256(params.powLimit)};
+        const arith_uint256 target_multiplier{update->target_multiplier};
+        if (transition) {
+            if (reference_target > pow_limit / target_multiplier) {
+                reference_target = pow_limit;
+            } else {
+                reference_target *= target_multiplier;
+            }
+        }
+        return CalculateASERTTarget(
+            reference_target,
+            params.nPowTargetSpacing,
+            pindexLast->GetMedianTimePast() - anchor->GetMedianTimePast() + params.nPowTargetSpacing,
+            pindexLast->nHeight - anchor->nHeight,
+            pow_limit,
+            ASERT_HALF_LIFE).GetCompact();
+    }
 
     if (pindexLast->nHeight >= NO_EXT_WORK_ACTIVATION_HEIGHT - 1) {
         // Resolve the anchor on this branch, never from the active chain or a

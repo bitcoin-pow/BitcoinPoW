@@ -10,6 +10,8 @@
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
 #include <consensus/params.h>
+#include <consensus/recovery_mainnet.h>
+#include <core_io.h>
 #include <crypto/hex_base.h>
 #include <hash.h>
 #include <kernel/messagestartchars.h>
@@ -28,8 +30,11 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <map>
+#include <set>
 #include <span>
+#include <string>
 #include <utility>
 
 using namespace util::hex_literals;
@@ -212,6 +217,58 @@ public:
             {115137, uint256{"6c1a7097b6629c996b22b080a72033a41f55ab05e9e5466183f1e8f1b74d4965"}},
             {consensus.historical_checkpoint->height, consensus.historical_checkpoint->hash},
         };
+        if constexpr (Consensus::MAINNET_BTCW_SPACE_UPDATE_HEIGHT < std::numeric_limits<int>::max()) {
+            assert(Consensus::MAINNET_BTCW_SPACE_UPDATE_ANCHOR_HEIGHT >= 0);
+            assert(Consensus::MAINNET_BTCW_SPACE_UPDATE_HEIGHT >
+                   Consensus::MAINNET_BTCW_SPACE_UPDATE_ANCHOR_HEIGHT);
+            assert(Consensus::MAINNET_BTCW_SPACE_UPDATE_TARGET_MULTIPLIER > 0);
+            assert(Consensus::MAINNET_BTCW_SPACE_UPDATE_TRANSITION_BLOCKS > 0);
+            const auto anchor_hash{
+                uint256::FromUserHex(Consensus::MAINNET_BTCW_SPACE_UPDATE_ANCHOR_HASH)};
+            assert(anchor_hash.has_value());
+            const auto [anchor_it, anchor_inserted]{
+                consensus.historical_checkpoints.emplace(
+                    Consensus::MAINNET_BTCW_SPACE_UPDATE_ANCHOR_HEIGHT, *anchor_hash)};
+            assert(anchor_inserted || anchor_it->second == *anchor_hash);
+            consensus.historical_checkpoint = Consensus::HistoricalCheckpoint{
+                Consensus::MAINNET_BTCW_SPACE_UPDATE_ANCHOR_HEIGHT, *anchor_hash};
+            consensus.defaultAssumeValid = *anchor_hash;
+
+            CMutableTransaction recovery_tx;
+            const bool decoded{DecodeHexTx(
+                recovery_tx,
+                std::string{Consensus::MAINNET_BTCW_SPACE_UPDATE_TX_HEX},
+                true,
+                true)};
+            assert(decoded);
+            const auto recovery_txid{
+                Txid::FromHex(Consensus::MAINNET_BTCW_SPACE_UPDATE_TXID)};
+            assert(recovery_txid.has_value());
+            assert(recovery_tx.GetHash() == *recovery_txid);
+            assert(recovery_tx.version == 2);
+            assert(recovery_tx.nLockTime == 0);
+            assert(!recovery_tx.HasWitness());
+            assert(recovery_tx.vin.size() ==
+                   static_cast<size_t>(Consensus::MAINNET_BTCW_SPACE_UPDATE_INPUT_COUNT));
+            assert(recovery_tx.vout.size() == 1);
+            assert(recovery_tx.vout.front().nValue ==
+                   Consensus::MAINNET_BTCW_SPACE_UPDATE_AMOUNT);
+            assert(std::ranges::all_of(recovery_tx.vin, [](const CTxIn& input) {
+                return input.scriptSig.empty() && input.nSequence == CTxIn::SEQUENCE_FINAL;
+            }));
+            std::set<COutPoint> unique_inputs;
+            for (const CTxIn& input : recovery_tx.vin) unique_inputs.insert(input.prevout);
+            assert(unique_inputs.size() == recovery_tx.vin.size());
+            const CScript& destination{recovery_tx.vout.front().scriptPubKey};
+            assert(destination.size() == 22 && destination[0] == OP_0 && destination[1] == 20);
+            consensus.btcw_space_update = Consensus::BtcwSpaceUpdateParams{
+                .lock_height = Consensus::MAINNET_BTCW_SPACE_UPDATE_ANCHOR_HEIGHT + 1,
+                .height = Consensus::MAINNET_BTCW_SPACE_UPDATE_HEIGHT,
+                .target_multiplier = Consensus::MAINNET_BTCW_SPACE_UPDATE_TARGET_MULTIPLIER,
+                .transition_blocks = Consensus::MAINNET_BTCW_SPACE_UPDATE_TRANSITION_BLOCKS,
+                .transaction = MakeTransactionRef(std::move(recovery_tx)),
+            };
+        }
 
         // No BTCW AssumeUTXO snapshot has been generated and verified yet.
         m_assumeutxo_data = {};

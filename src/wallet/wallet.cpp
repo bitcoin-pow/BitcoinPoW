@@ -18,6 +18,7 @@
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
+#include <consensus/recovery.h>
 #include <consensus/validation.h>
 #include <script/interpreter.h>
 #include <external_signer.h>
@@ -4811,6 +4812,15 @@ std::optional<uint256> CWallet::MineStakeBlock(ChainstateManager& chainman, cons
     options.coinbase_output_script = CScript{};
     options.include_dummy_extranonce = true;
     options.test_block_validity = false;
+    options.btcw_space_update_stake_template = true;
+    int next_height;
+    {
+        LOCK(cs_main);
+        const CBlockIndex* tip{chainman.ActiveChain().Tip()};
+        if (!tip) return std::nullopt;
+        next_height = tip->nHeight + 1;
+    }
+    const Consensus::Params& consensus{chainman.GetConsensus()};
     auto block_template{node::BlockAssembler{chainman.ActiveChainstate(), &mempool, options}.CreateNewBlock()};
     if (!block_template) return std::nullopt;
     CBlock block{std::move(block_template->block)};
@@ -4825,6 +4835,12 @@ std::optional<uint256> CWallet::MineStakeBlock(ChainstateManager& chainman, cons
 
     std::set<std::pair<const CWalletTx*, unsigned int>> coins;
     SelectCoinsForStaking(coins);
+    if (Consensus::BtcwSpaceUpdateInputsLocked(consensus, next_height)) {
+        std::erase_if(coins, [&](const auto& coin) {
+            return Consensus::IsBtcwSpaceUpdateInput(
+                consensus, COutPoint{coin.first->GetHash(), coin.second});
+        });
+    }
     if (coins.empty()) {
         WalletLogPrintf("Stake creation failed: no eligible P2PK/P2PKH wallet outputs\n");
         return std::nullopt;
@@ -4837,15 +4853,29 @@ std::optional<uint256> CWallet::MineStakeBlock(ChainstateManager& chainman, cons
     block.nTime = block_time;
     block.vtx.insert(block.vtx.begin() + 1, MakeTransactionRef(std::move(coinstake)));
     block.prevoutStake = block.vtx[1]->vin[0].prevout;
+    if (Consensus::IsBtcwSpaceUpdateHeight(consensus, next_height) &&
+        !Consensus::IsBtcwSpaceUpdateTransactionAt(consensus, block, next_height, 2)) {
+        WalletLogPrintf("BTCW-SPACE Update transaction is missing from the stake block template\n");
+        return std::nullopt;
+    }
 
     {
         LOCK(cs_main);
         CBlockIndex* tip{chainman.ActiveChain().Tip()};
         if (!tip || tip->GetBlockHash() != block.hashPrevBlock) return std::nullopt;
-        chainman.GenerateCoinbaseCommitment(block, tip);
     }
-    block.hashMerkleRoot = BlockMerkleRoot(block);
+    node::RegenerateCommitments(block, chainman);
     if (!SignStakeBlock(block, key, max_seconds)) return std::nullopt;
+    {
+        LOCK(cs_main);
+        CBlockIndex* tip{chainman.ActiveChain().Tip()};
+        if (!tip || tip->GetBlockHash() != block.hashPrevBlock) return std::nullopt;
+        if (BlockValidationState state{TestBlockValidity(chainman.ActiveChainstate(), block, false, true)};
+            !state.IsValid()) {
+            WalletLogPrintf("Stake block validity check failed: %s\n", state.ToString());
+            return std::nullopt;
+        }
+    }
 
     auto mined{std::make_shared<const CBlock>(std::move(block))};
     bool is_new{false};

@@ -15,6 +15,7 @@
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
+#include <consensus/recovery.h>
 #include <consensus/tx_check.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
@@ -817,6 +818,14 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
 
     if (!CheckTransaction(tx, state)) {
         return false; // state filled in by CheckTransaction
+    }
+
+    const Consensus::Params& consensus{m_active_chainstate.m_chainman.GetConsensus()};
+    if (Consensus::BtcwSpaceUpdateEnabled(consensus) &&
+        m_active_chainstate.m_chain.Height() < consensus.btcw_space_update->height &&
+        Consensus::SpendsBtcwSpaceUpdateInput(consensus, tx)) {
+        return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY,
+                             "btcw-space-update-input-locked");
     }
 
     // Coinbase is only valid in a block, not as a loose transaction
@@ -2383,6 +2392,10 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         LogError("%s: Consensus::CheckBlock: %s\n", __func__, state.ToString());
         return false;
     }
+    if (!Consensus::CheckBtcwSpaceUpdateBlock(
+            params.GetConsensus(), block, pindex->nHeight, state)) {
+        return false;
+    }
 
     // verify that the view's current state corresponds to the previous block
     uint256 hashPrevBlock = pindex->pprev == nullptr ? uint256() : pindex->pprev->GetBlockHash();
@@ -2635,7 +2648,9 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             nActualStakeReward = tx.GetValueOut() - value_in;
         }
 
-        if (!tx.IsCoinBase() && fScriptChecks)
+        const bool skip_recovery_scripts{Consensus::IsBtcwSpaceUpdateTransactionAt(
+            params.GetConsensus(), block, pindex->nHeight, i)};
+        if (!tx.IsCoinBase() && fScriptChecks && !skip_recovery_scripts)
         {
             bool fCacheResults = fJustCheck; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
             bool tx_ok;
@@ -4529,6 +4544,11 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
 static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& state, const ChainstateManager& chainman, const CBlockIndex* pindexPrev)
 {
     const int nHeight = pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1;
+
+    if (!Consensus::CheckBtcwSpaceUpdateBlock(
+            chainman.GetConsensus(), block, nHeight, state)) {
+        return false;
+    }
 
     if (!CheckBlockSignatureEncoding(block, nHeight)) {
         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-signature-encoding", "non-canonical block signature");

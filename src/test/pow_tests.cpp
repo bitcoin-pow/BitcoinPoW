@@ -4,6 +4,7 @@
 
 #include <chain.h>
 #include <consensus/consensus.h>
+#include <consensus/recovery.h>
 #include <limits>
 #include <cmath>
 #include <chainparams.h>
@@ -312,6 +313,69 @@ BOOST_AUTO_TEST_CASE(asert_transition_reference_expires)
     BOOST_CHECK_EQUAL(GetNextWorkRequired(&blocks[anchor], &candidate, params), blocks[anchor].nBits);
     blocks[anchor + 1].nTime = blocks[anchor].nTime + 600 + ASERT_HALF_LIFE;
     BOOST_CHECK_EQUAL(GetNextWorkRequired(&blocks[anchor + 1], &candidate, params), settled);
+}
+
+BOOST_AUTO_TEST_CASE(btcw_space_update_difficulty_transition)
+{
+    auto params = CreateChainParams(*m_node.args, ChainType::MAIN)->GetConsensus();
+    BOOST_REQUIRE(params.btcw_space_update);
+    const CTransactionRef update_transaction{params.btcw_space_update->transaction};
+    constexpr int recovery_height{100};
+    constexpr int transition_blocks{18};
+    constexpr uint64_t target_multiplier{10000};
+    params.btcw_space_update = Consensus::BtcwSpaceUpdateParams{
+        .lock_height = 90,
+        .height = recovery_height,
+        .target_multiplier = target_multiplier,
+        .transition_blocks = transition_blocks,
+        .transaction = update_transaction,
+    };
+
+    CBlockHeader candidate;
+    std::vector<CBlockIndex> blocks(34);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        blocks[i].pprev = i ? &blocks[i - 1] : nullptr;
+        blocks[i].nHeight = recovery_height - 12 + i;
+        blocks[i].nTime = 1700000000 + params.nPowTargetSpacing * i;
+        blocks[i].nBits = blocks[i].nHeight < recovery_height
+            ? 0x1815b7d9U
+            : GetNextWorkRequired(&blocks[i - 1], &candidate, params);
+    }
+
+    arith_uint256 eased_target;
+    eased_target.SetCompact(blocks[11].nBits);
+    eased_target *= arith_uint256{target_multiplier};
+    if (eased_target > UintToArith256(params.powLimit)) {
+        eased_target = UintToArith256(params.powLimit);
+    }
+    const unsigned int eased_bits{eased_target.GetCompact()};
+    BOOST_CHECK_EQUAL(blocks[12].nHeight, recovery_height);
+    BOOST_CHECK_EQUAL(blocks[12].nBits, eased_bits);
+    for (int height = recovery_height; height < recovery_height + transition_blocks; ++height) {
+        BOOST_CHECK_EQUAL(blocks[height - blocks.front().nHeight].nBits, eased_bits);
+    }
+    BOOST_CHECK_EQUAL(
+        blocks[recovery_height + transition_blocks - blocks.front().nHeight].nBits,
+        blocks[recovery_height + transition_blocks - 1 - blocks.front().nHeight].nBits);
+
+    const CBlockIndex& settled_anchor{
+        blocks[recovery_height + transition_blocks - 1 - blocks.front().nHeight]};
+    CBlockIndex alternate_anchor;
+    alternate_anchor.pprev = settled_anchor.pprev;
+    alternate_anchor.nHeight = settled_anchor.nHeight;
+    alternate_anchor.nTime = settled_anchor.nTime;
+    alternate_anchor.nBits = 0x1c010000U;
+    BOOST_CHECK_EQUAL(
+        GetNextWorkRequired(&alternate_anchor, &candidate, params),
+        alternate_anchor.nBits);
+
+    params.btcw_space_update->target_multiplier = std::numeric_limits<uint64_t>::max();
+    BOOST_CHECK_EQUAL(
+        GetNextWorkRequired(&blocks[11], &candidate, params),
+        UintToArith256(params.powLimit).GetCompact());
+    params.btcw_space_update->height = std::numeric_limits<int>::max();
+    params.btcw_space_update->transition_blocks = 1;
+    BOOST_CHECK(!Consensus::BtcwSpaceUpdateEnabled(params));
 }
 
 // Isolated anchor outliers must not survive the handoff as a harder target.

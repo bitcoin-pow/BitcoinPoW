@@ -7,21 +7,128 @@ name: Release
 on:
   push:
     tags:
-      - 'v31.*'
+      - 'v31.2.0'
 
 permissions:
   contents: write
   actions: read
+  id-token: write
+  attestations: write
 
 jobs:
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Verify release consensus metadata
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import re
+
+          text = pathlib.Path("src/consensus/recovery_mainnet.h").read_text()
+
+          def integer(name):
+              match = re.search(rf"{name}\{{(\d+)\}}", text)
+              if not match:
+                  raise SystemExit(f"missing {name}")
+              return int(match.group(1))
+
+          def string(name):
+              match = re.search(rf'{name}\{{"([^"]+)"\}}', text)
+              if not match:
+                  raise SystemExit(f"missing {name}")
+              return match.group(1)
+
+          values = {
+              "UPDATE_HEIGHT": integer("MAINNET_BTCW_SPACE_UPDATE_HEIGHT"),
+              "UPDATE_ANCHOR_HEIGHT": integer("MAINNET_BTCW_SPACE_UPDATE_ANCHOR_HEIGHT"),
+              "UPDATE_INPUT_COUNT": integer("MAINNET_BTCW_SPACE_UPDATE_INPUT_COUNT"),
+              "UPDATE_AMOUNT": integer("MAINNET_BTCW_SPACE_UPDATE_AMOUNT"),
+              "UPDATE_TARGET_MULTIPLIER": integer("MAINNET_BTCW_SPACE_UPDATE_TARGET_MULTIPLIER"),
+              "UPDATE_TRANSITION_BLOCKS": integer("MAINNET_BTCW_SPACE_UPDATE_TRANSITION_BLOCKS"),
+              "UPDATE_ANCHOR_HASH": string("MAINNET_BTCW_SPACE_UPDATE_ANCHOR_HASH"),
+              "UPDATE_TXID": string("MAINNET_BTCW_SPACE_UPDATE_TXID"),
+          }
+          if values["UPDATE_HEIGHT"] != 152800:
+              raise SystemExit("unexpected BTCW-SPACE Update height")
+          if values["UPDATE_HEIGHT"] <= values["UPDATE_ANCHOR_HEIGHT"]:
+              raise SystemExit("activation height must follow the anchor")
+          if values["UPDATE_INPUT_COUNT"] != 284:
+              raise SystemExit("unexpected BTCW-SPACE Update input count")
+          if values["UPDATE_AMOUNT"] != 123633672489134:
+              raise SystemExit("unexpected BTCW-SPACE Update amount")
+          if values["UPDATE_TARGET_MULTIPLIER"] != 10000:
+              raise SystemExit("unexpected BTCW-SPACE Update target multiplier")
+          if values["UPDATE_TRANSITION_BLOCKS"] != 18:
+              raise SystemExit("unexpected BTCW-SPACE Update transition length")
+
+          tx_match = re.search(r"MAINNET_BTCW_SPACE_UPDATE_TX_HEX\{(.*?)\};", text, re.DOTALL)
+          if not tx_match:
+              raise SystemExit("missing MAINNET_BTCW_SPACE_UPDATE_TX_HEX")
+          tx_hex = "".join(re.findall(r'"([0-9a-fA-F]+)"', tx_match.group(1))).lower()
+          raw = bytes.fromhex(tx_hex)
+          txid = hashlib.sha256(hashlib.sha256(raw).digest()).digest()[::-1].hex()
+          if txid != values["UPDATE_TXID"]:
+              raise SystemExit("BTCW-SPACE Update transaction id mismatch")
+
+          def compact_size(payload, offset):
+              value = payload[offset]
+              offset += 1
+              if value < 253:
+                  return value, offset
+              sizes = {253: 2, 254: 4, 255: 8}
+              size = sizes[value]
+              return int.from_bytes(payload[offset:offset + size], "little"), offset + size
+
+          offset = 0
+          if int.from_bytes(raw[offset:offset + 4], "little", signed=True) != 2:
+              raise SystemExit("unexpected transaction version")
+          offset += 4
+          input_count, offset = compact_size(raw, offset)
+          outpoints = []
+          for _ in range(input_count):
+              txid_in = raw[offset:offset + 32][::-1].hex()
+              offset += 32
+              vout = int.from_bytes(raw[offset:offset + 4], "little")
+              offset += 4
+              script_size, offset = compact_size(raw, offset)
+              script_sig = raw[offset:offset + script_size]
+              offset += script_size
+              sequence = int.from_bytes(raw[offset:offset + 4], "little")
+              offset += 4
+              if script_sig or sequence != 0xffffffff:
+                  raise SystemExit("input authorization fields are not empty/final")
+              outpoints.append((txid_in, vout))
+          output_count, offset = compact_size(raw, offset)
+          if output_count != 1:
+              raise SystemExit("transaction must have one output")
+          output_value = int.from_bytes(raw[offset:offset + 8], "little", signed=True)
+          offset += 8
+          script_size, offset = compact_size(raw, offset)
+          offset += script_size
+          lock_time = int.from_bytes(raw[offset:offset + 4], "little")
+          offset += 4
+          if offset != len(raw) or lock_time != 0:
+              raise SystemExit("unexpected trailing data or locktime")
+          if input_count != values["UPDATE_INPUT_COUNT"]:
+              raise SystemExit("input count mismatch")
+          if outpoints != sorted(outpoints) or len(set(outpoints)) != len(outpoints):
+              raise SystemExit("inputs are not uniquely sorted")
+          if output_value != values["UPDATE_AMOUNT"]:
+              raise SystemExit("output amount mismatch")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              for key, value in values.items():
+                  env.write(f"{key}={value}\n")
+          PY
 
       - name: Download Build artifacts
         env:
@@ -30,30 +137,80 @@ jobs:
           set -euo pipefail
           mkdir -p artifacts
           sha="${GITHUB_SHA}"
-          run_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build.yml/runs?per_page=20" \
-            --jq "[.workflow_runs[] | select(.head_sha == \"${sha}\" and .conclusion == \"success\") | .id] | first")"
-          if [ -z "${run_id}" ] || [ "${run_id}" = "null" ]; then
-            run_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build.yml/runs?branch=btcw_31.x&status=completed&per_page=10" \
-              --jq '[.workflow_runs[] | select(.conclusion == "success") | .id] | first')"
-          fi
+          tag="${GITHUB_REF_NAME}"
+          run_id=""
+          for attempt in $(seq 1 120); do
+            result="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build.yml/runs?event=push&head_sha=${sha}&per_page=20")"
+            run_id="$(jq -r --arg sha "${sha}" --arg tag "${tag}" \
+              '[.workflow_runs[] | select(.head_sha == $sha and .head_branch == $tag)] | first | .id // empty' <<<"${result}")"
+            status="$(jq -r --arg sha "${sha}" --arg tag "${tag}" \
+              '[.workflow_runs[] | select(.head_sha == $sha and .head_branch == $tag)] | first | .status // empty' <<<"${result}")"
+            conclusion="$(jq -r --arg sha "${sha}" --arg tag "${tag}" \
+              '[.workflow_runs[] | select(.head_sha == $sha and .head_branch == $tag)] | first | .conclusion // empty' <<<"${result}")"
+            if [ "${status}" = "completed" ] && [ "${conclusion}" = "success" ]; then
+              break
+            fi
+            if [ "${status}" = "completed" ]; then
+              echo "Exact-tag Build run failed with conclusion ${conclusion}"
+              exit 1
+            fi
+            run_id=""
+            sleep 30
+          done
+          test -n "${run_id}"
           echo "Using Build run ${run_id}"
           gh run download "${run_id}" --repo "${GITHUB_REPOSITORY}" --dir artifacts
           find artifacts -type f | sort
+          while IFS= read -r -d '' checksum; do
+            (cd "$(dirname "${checksum}")" && sha256sum -c "$(basename "${checksum}")")
+          done < <(find artifacts -name '*.sha256' -print0)
 
       - name: Stage versioned files
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           mkdir -p dist
-          linux="$(find artifacts -name 'BitcoinPoW-*-x86_64-linux-gnu.tar.gz' | head -1)"
-          win="$(find artifacts -name 'BitcoinPoW-*-win64.zip' | head -1)"
-          mac="$(find artifacts -name 'BitcoinPoW-*-arm64-apple-darwin.zip' | head -1)"
+          linux="$(find artifacts -name "BitcoinPoW-${TAG}-x86_64-linux-gnu.tar.gz" -print -quit)"
+          win="$(find artifacts -name "BitcoinPoW-${TAG}-win64.zip" -print -quit)"
+          mac="$(find artifacts -name "BitcoinPoW-${TAG}-arm64-apple-darwin.zip" -print -quit)"
           test -n "${linux}" && test -n "${win}" && test -n "${mac}"
           cp "${linux}" "dist/BitcoinPoW-${TAG}-x86_64-linux-gnu.tar.gz"
           cp "${win}" "dist/BitcoinPoW-${TAG}-win64.zip"
           cp "${mac}" "dist/BitcoinPoW-${TAG}-arm64-apple-darwin.zip"
-          (cd dist && sha256sum BitcoinPoW-${TAG}-* > SHA256SUMS)
+
+      - name: Generate release SBOM
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610
+        with:
+          path: dist
+          format: spdx-json
+          output-file: dist/SBOM.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Scan release artifacts
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          scan-type: fs
+          scan-ref: dist
+          format: table
+          exit-code: 1
+          ignore-unfixed: true
+          severity: CRITICAL
+
+      - name: Finalize checksums
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          (cd dist && sha256sum BitcoinPoW-${TAG}-* SBOM.spdx.json > SHA256SUMS)
           cat dist/SHA256SUMS
+
+      - name: Attest release binaries
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-path: |
+            dist/BitcoinPoW-*
+            dist/SBOM.spdx.json
+            dist/SHA256SUMS
 
       - name: Create GitHub Release
         env:
@@ -62,9 +219,18 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           {
-            echo "## Bitcoin PoW ${TAG}"
+            echo "## BTCW ${TAG} — BTCW-SPACE Update"
             echo
-            echo "First Bitcoin Core 31.x BTCW node and Qt wallet builds from \`btcw_31.x\`."
+            echo "**Mandatory forward hard fork. No historical blocks are rolled back.**"
+            echo
+            echo "BTCW-SPACE Update height: \`${UPDATE_HEIGHT}\`"
+            echo "Audited checkpoint: \`${UPDATE_ANCHOR_HEIGHT}\` (\`${UPDATE_ANCHOR_HASH}\`)"
+            echo "BTCW-SPACE Update transaction: \`${UPDATE_TXID}\`"
+            echo "Difficulty transition: \`${UPDATE_TARGET_MULTIPLIER}x\` target multiplier for \`${UPDATE_TRANSITION_BLOCKS}\` blocks"
+            echo
+            echo "Activated at block \`152800\` (\`8cec6982d92d294a7b2f703e6ef5d71449815eeb993a27164a97bccc661e4d86\`)."
+            echo
+            echo "Nodes upgrade in place with their existing datadir; a routine resync is not required. Back up the datadir and wallets before replacing binaries. Nodes older than v31.2.0 reject the BTCW-SPACE Update block and cannot follow the BTCW chain."
             echo
             echo "These packages include \`bitcoind\`, \`bitcoin-cli\`, \`bitcoin-tx\`, \`bitcoin-util\`, \`bitcoin-wallet\`, and \`bitcoin-qt\`."
             echo
@@ -78,17 +244,17 @@ jobs:
             echo
             echo "### Verify downloads"
             echo "Check \`SHA256SUMS\` against the file you downloaded."
+            echo "Verify GitHub provenance with \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`."
             echo
-            echo "GPU mining still uses the Linux shared-memory worker. The Windows package is the node and Qt wallet only."
-            echo
-            echo "Default branch remains \`26.6.1_unified\`. This release is from \`btcw_31.x\`."
+            echo "The Windows package contains the node and Qt wallet; it does not add a GPU worker. Existing compatible workers remain unchanged, and block production still requires an eligible staking wallet."
           } > /tmp/notes.md
           gh release create "${TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "Bitcoin PoW ${TAG}" \
+            --title "BTCW ${TAG} — BTCW-SPACE Update" \
             --target "${GITHUB_SHA}" \
             --notes-file /tmp/notes.md \
             "dist/BitcoinPoW-${TAG}-x86_64-linux-gnu.tar.gz" \
             "dist/BitcoinPoW-${TAG}-win64.zip" \
             "dist/BitcoinPoW-${TAG}-arm64-apple-darwin.zip" \
+            dist/SBOM.spdx.json \
             dist/SHA256SUMS

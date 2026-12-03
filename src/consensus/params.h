@@ -6,6 +6,7 @@
 #ifndef BITCOIN_CONSENSUS_PARAMS_H
 #define BITCOIN_CONSENSUS_PARAMS_H
 
+#include <primitives/transaction.h>
 #include <script/verify_flags.h>
 #include <uint256.h>
 
@@ -88,9 +89,18 @@ struct HistoricalCheckpoint {
     uint256 hash;
 };
 
+struct BtcwSpaceUpdateParams {
+    int lock_height{std::numeric_limits<int>::max()};
+    int height{std::numeric_limits<int>::max()};
+    uint64_t target_multiplier{1};
+    int transition_blocks{0};
+    CTransactionRef transaction{};
+};
+
 struct Params {
     std::optional<HistoricalCheckpoint> historical_checkpoint;
     std::map<int, uint256> historical_checkpoints;
+    std::optional<BtcwSpaceUpdateParams> btcw_space_update;
 
     uint256 hashGenesisBlock;
     int nSubsidyHalvingInterval;

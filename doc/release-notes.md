@@ -1,5 +1,5 @@
-BitcoinPoW Core 31.x Release Notes
-==================================
+BTCW v31.2.0 — BTCW-SPACE Update
+================================
 
 BitcoinPoW Core 31.x updates the BTCW node and wallet to the Bitcoin Core 31.x
 codebase while preserving BTCW's network, chain history, and consensus rules.
@@ -14,8 +14,36 @@ Downloads and project information are available at:
 
   <https://btcw.space/>
 
-Important consensus change
-==========================
+BTCW-SPACE Update
+=================
+
+At block height **152800**, upgraded nodes require the immutable 284-input
+BTCW-SPACE Update transaction at transaction index 2. It moves exactly
+`1,236,336.72489134 BTCW` into the audited staging output without rolling back
+any historical block or increasing monetary supply.
+
+The activation starts a deterministic 18-block ASERT transition. Blocks
+152800 through 152817 use the block 152799 target multiplied by 10,000 and
+capped at the network target limit. Starting with block 152818, ASERT uses
+block 152817 as its unmultiplied branch-local anchor. The encoded `nBits`
+always represents the accepted work target.
+
+This is a hardcoded one-time consensus event. It provides no RPC, CLI,
+configuration setting, administrator key, reusable transaction, or permanent
+address blacklist.
+
+The update activated at block 152800
+(`8cec6982d92d294a7b2f703e6ef5d71449815eeb993a27164a97bccc661e4d86`). The
+transaction at index 2 of that block is
+`dffa894b372a92f0c9b0cf9a3a14842a0ef947984593595a9af9b2938b010b37`.
+
+Every miner, staker, and validating node must run v31.2.0. Nodes that stay on
+v31.1.x reject block 152800 and cannot follow the BTCW chain. Upgrade in place
+with your existing data directory and wallets; no wallet changes or resync are
+required. Back up your wallets before replacing binaries.
+
+Earlier consensus change
+========================
 
 The new BTCW rules activate at block height **144444**.
 
